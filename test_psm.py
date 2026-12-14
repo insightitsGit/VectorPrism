@@ -177,7 +177,8 @@ class _FakeDB(VectorDBClient):
     def upsert(self, *a, **kw):
         pass
 
-    def query_dense_slice(self, vector_slice, min_truth, max_anchor_dist, limit, model_version=None):
+    def query_dense_slice(self, vector_slice, min_truth, max_anchor_dist, limit, model_version=None, as_of=None, as_of_transaction=None):
+        assert as_of is None and as_of_transaction is None, 'mock supports non-temporal queries only'
         return self.docs[:limit]
 
 
