@@ -26,7 +26,7 @@ class RelationDiscovery:
         s, o = (x[C.RELATIONAL.start:C.RELATIONAL.end] for x in (s,o))
         if not np.isfinite([s,o]).all():
             raise ValueError("nonfinite relational slice")
-        distances = np.linalg.norm(s + self.weights - o, ord=1, axis=1)
+        distances = np.linalg.norm(s + self.weights - o, ord=2, axis=1)
         order = sorted(range(len(self.labels)), key=lambda i: (distances[i], self.labels[i]))
         i = order[0]
         margin = float(distances[order[1]] - distances[i]) if len(order)>1 else None
