@@ -58,16 +58,16 @@ def main(argv: Optional[list] = None) -> dict:
     )
     args = p.parse_args(argv)
 
-    encoder = build_encoder(args.encoder, args.device)
-    if encoder.embedding_dim != 768:
-        raise SystemExit(f"Adapter expects 768d base embeddings; got {encoder.embedding_dim}")
-
     relation_vocab = None
     enabled = {"dense": False, "relational": False, "disentangled": False,
                "hyperbolic": False, "identity": True, "causal": False}
 
     if args.init:
         ckpt = load_checkpoint(args.init, unsafe_pickle=bool(args.unsafe_pickle))
+        prior_encoder = ckpt.get("meta", {}).get("encoder")
+        aliases = {"hash", "hashing", "test"}
+        if prior_encoder and prior_encoder != args.encoder and not {prior_encoder, args.encoder} <= aliases:
+            raise SystemExit(f"Checkpoint encoder {prior_encoder!r} does not match {args.encoder!r}")
         adapter = ckpt["adapter"].to(args.device)
         relation_table = ckpt["relation_table"]
         relation_vocab = ckpt.get("relation_vocab")
@@ -84,6 +84,10 @@ def main(argv: Optional[list] = None) -> dict:
         relation_table = RelationEmbeddingTable(args.num_relations, C.RELATIONAL.length).to(args.device)
         model_version = args.model_version if args.model_version is not None else 1
 
+    encoder = build_encoder(args.encoder, args.device)
+    if encoder.embedding_dim != adapter.base_dim:
+        raise SystemExit(f"Adapter expects {adapter.base_dim}d base embeddings; got {encoder.embedding_dim}")
+
     loader, aux = make_channel_dataloader(
         args.channel,
         args.data,
@@ -94,9 +98,20 @@ def main(argv: Optional[list] = None) -> dict:
     )
 
     if args.channel == "relational":
+        previous_vocab = relation_vocab
         relation_vocab = aux["relation_vocab"]
-        if relation_table is None or relation_table.table.num_embeddings < relation_vocab.size:
-            relation_table = RelationEmbeddingTable(relation_vocab.size, C.RELATIONAL.length).to(args.device)
+        # The table must have exactly one row per known relation: extra
+        # randomly initialized rows are not trained labels and cannot be served.
+        if previous_vocab is None or relation_table is None or relation_table.table.num_embeddings != relation_vocab.size:
+            resized = RelationEmbeddingTable(relation_vocab.size, C.RELATIONAL.length).to(args.device)
+            if previous_vocab is not None and relation_table is not None:
+                if relation_table.table.num_embeddings < previous_vocab.size:
+                    raise ValueError("Checkpoint relation table smaller than its vocabulary")
+                with torch.no_grad():
+                    for label in previous_vocab.itos:
+                        resized.table.weight[relation_vocab.encode(label)].copy_(
+                            relation_table.table.weight[previous_vocab.encode(label)])
+            relation_table = resized
         relation_table = relation_table.to(args.device)
     if args.channel == "disentangled":
         n_classes = aux.get("num_classes", args.num_disentangled_classes)
@@ -154,3 +169,4 @@ def main(argv: Optional[list] = None) -> dict:
 
 if __name__ == "__main__":
     main()
+

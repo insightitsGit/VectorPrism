@@ -1,0 +1,57 @@
+name: Real relational checkpoint pilot
+on:
+  push:
+    branches: [research/relation-discovery]
+    paths:
+      - research/fewrel_relation_pilot.py
+      - .github/workflows/real-relation-pilot.yml
+      - vectorprism/train.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  real-checkpoint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: insightitsGit/cpullm
+          ref: 8ac5524d0da876dab342539e3c867e5f4c387933
+          path: cpullm-source
+          sparse-checkout: src/cpu_llm/checkpoints
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: thunlp/FewRel
+          ref: 278a2315d2138810a379cd8d5718914dc56e2582
+          path: fewrel-source
+          sparse-checkout: data
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CPU dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[encoder]"
+      - name: Train and measure only the relational channel
+        env:
+          TOKENIZERS_PARALLELISM: "false"
+          CUDA_VISIBLE_DEVICES: ""
+          OMP_NUM_THREADS: "2"
+        run: |
+          python research/fewrel_relation_pilot.py \
+            --checkpoint cpullm-source/src/cpu_llm/checkpoints/vectorprism.pt \
+            --data fewrel-source/data \
+            --out relation-pilot-output
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: experimental-relation-checkpoint-and-metrics
+          path: relation-pilot-output/
+          if-no-files-found: warn
+          retention-days: 30

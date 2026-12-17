@@ -30,3 +30,22 @@ def test_disabled():
     c["enabled_channels"]={}
     with pytest.raises(ValueError):
         RelationDiscovery(c,max_distance=1,min_margin=0)
+
+
+
+def test_relational_training_creates_exact_vocabulary_table(tmp_path):
+    from pathlib import Path
+    from vectorprism.train import main
+    from vectorprism.checkpointing import load_checkpoint
+
+    out = tmp_path / "relation.pt"
+    data = Path(__file__).resolve().parents[1] / "data" / "relational.example.jsonl"
+    main(["--channel", "relational", "--data", str(data), "--out", str(out),
+          "--encoder", "hash", "--epochs", "1"])
+    ckpt = load_checkpoint(out)
+    assert ckpt["relation_table"].table.num_embeddings == ckpt["relation_vocab"].size
+    RelationDiscovery(ckpt, max_distance=1.0, min_margin=0.1)
+    # Reject mismatched encoders before trying to download one.
+    with pytest.raises(SystemExit, match="does not match"):
+        main(["--channel", "relational", "--data", str(data), "--init", str(out),
+              "--encoder", "sentence-transformers/all-mpnet-base-v2", "--epochs", "1"])
