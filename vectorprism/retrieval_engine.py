@@ -452,12 +452,13 @@ class PSMRetrievalEngine:
                 active_scores.append(score)
                 active_weights.append(float(weight))
         weights = np.asarray(active_weights, dtype=np.float32)
-        weights /= weights.sum()
-        if len(active_scores) == 1:
+        if len(active_scores) == 1 or weights.sum() <= 0:
             final_scores = s_dense
         elif self.fusion == "rrf":
+            weights /= weights.sum()
             final_scores = self._rrf_fuse(active_scores, weights)
         else:
+            weights /= weights.sum()
             final_scores = np.column_stack([self.zscore_normalize(s) for s in active_scores]) @ weights
 
         ranked_indices = sorted(range(len(candidates)), key=lambda i: (-float(final_scores[i]), str(candidates[i]["document_id"])))[:max(0, top_k)]

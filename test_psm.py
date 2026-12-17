@@ -221,8 +221,11 @@ class TestRetrievalEngine:
     def test_causal_uses_asymmetric_matrix(self):
         """Train/serve parity: retrieval score is q^T M c (not plain dot product)."""
         db = _FakeDB(n=20, seed=1)
+        # Explicitly mark the synthetic causal geometry eligible; random header
+        # bits cannot authorize a channel under the new retrieval contract.
         # Unit-normalize causal slices so outer-product M has a unique maximizer.
         for doc in db.docs:
+            doc["tensor_1024d"][:16] = C.pack_header(C.BIT_DENSE | C.BIT_CAUSAL | C.BIT_IDENTITY, 1, 0, 0)
             c = doc["tensor_1024d"][C.CAUSAL_TIME.start:C.CAUSAL_TIME.end]
             doc["tensor_1024d"][C.CAUSAL_TIME.start:C.CAUSAL_TIME.end] = c / (np.linalg.norm(c) + 1e-7)
 
@@ -374,3 +377,4 @@ class TestPlumbing:
         assert loaded["model_version"] == 9
         assert loaded["causal_matrix"].shape == (128, 128)
         assert isinstance(loaded["adapter"], MultiTaskProjectionAdapter)
+
