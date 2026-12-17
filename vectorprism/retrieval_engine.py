@@ -129,8 +129,11 @@ class PSMRetrievalEngine:
         beam_width: Optional[int] = None,
         max_stage1_candidates: Optional[int] = None,
         model_version: Optional[int] = None,
+        enabled_channels: Optional[Dict[str, bool]] = None,
     ):
         self.db = db_client
+        self.model_version = model_version
+        self.enabled_channels = None if enabled_channels is None else dict(enabled_channels)
         self.classifier = IntentClassifier(
             hard_truth_filter=hard_truth_filter,
             model_version=model_version,
@@ -256,10 +259,11 @@ class PSMRetrievalEngine:
         Channel hops are independent of dense membership so Stage-2 bonuses still apply
         when gold is already in the dense pool.
         """
-        use_struct = any(
-            x is not None for x in (self.causal_graph, self.taxonomy_graph, self.relational_index)
-        )
-        dense_limit = self.stage1_dense_limit if use_struct else 100
+        eligible = filters.get("eligible_channels", {"causal", "hyperbolic", "relational"})
+        use_struct = any(x is not None and name in eligible for name, x in (
+            ("causal", self.causal_graph), ("hyperbolic", self.taxonomy_graph),
+            ("relational", self.relational_index)))
+        dense_limit = max(self.stage1_dense_limit if use_struct else 100, filters.get("top_k", 0))
         candidates = self.db.query_dense_slice(
             vector_slice=dense_query_slice,
             min_truth=filters["min_truth"],
@@ -280,7 +284,7 @@ class PSMRetrievalEngine:
         have = {c["document_id"] for c in candidates}
         to_fetch: List[str] = []
 
-        if self.causal_graph is not None:
+        if self.causal_graph is not None and "causal" in eligible:
             expanded = self.causal_graph.expand(
                 seed_ids,
                 hops=self.stage1_graph_hops,
@@ -295,7 +299,7 @@ class PSMRetrievalEngine:
                 if did not in have:
                     to_fetch.append(did)
 
-        if self.taxonomy_graph is not None:
+        if self.taxonomy_graph is not None and "hyperbolic" in eligible:
             lineage = self.taxonomy_graph.get_lineage(
                 seed_ids,
                 depth_delta=self.stage1_graph_hops,
@@ -308,7 +312,7 @@ class PSMRetrievalEngine:
                 if did not in have:
                     to_fetch.append(did)
 
-        if self.relational_index is not None:
+        if self.relational_index is not None and "relational" in eligible:
             for did in self.relational_index.match_predicates(query_text, limit=20):
                 rel_hops[did] = 1
                 if did not in have:
@@ -372,6 +376,15 @@ class PSMRetrievalEngine:
         assert query_1024d.shape == (1024,), f"expected 1024d query vector, got {query_1024d.shape}"
         t0 = time.perf_counter()
         w_intent, filters = self.classifier.classify(query_text)
+        header = C.unpack_header(query_1024d)
+        names = ("dense", "relational", "disentangled", "hyperbolic", "causal")
+        bits = (C.BIT_DENSE, C.BIT_RELATIONAL, C.BIT_DISENTANGLED, C.BIT_HYPERBOLIC, C.BIT_CAUSAL)
+        eligible = {"dense"}
+        for name, bit in zip(names[1:], bits[1:]):
+            if header["bitmask"] & bit and (self.enabled_channels is None or self.enabled_channels.get(name, False)):
+                eligible.add(name)
+        filters["eligible_channels"] = eligible
+        filters["top_k"] = max(0, top_k)
         if as_of is not None:
             filters["as_of"] = coerce_unix_epoch_seconds(as_of, field_name="as_of")
         if as_of_transaction is not None:
@@ -398,53 +411,56 @@ class PSMRetrievalEngine:
             return []
 
         candidate_matrix = np.stack([c["tensor_1024d"] for c in candidates])
-        c_dense = candidate_matrix[:, C.DENSE_CORE.start : C.DENSE_CORE.end]
+        # Only compare geometry enabled for the query AND the entire pool.
+        # Missing flags and incompatible version metadata cannot vote via an
+        # auxiliary score. Compute active columns only, so 0 * NaN is avoided.
+        for row in candidate_matrix:
+            rh = C.unpack_header(row)
+            if rh["model_version"] != header["model_version"]:
+                eligible.intersection_update({"dense"})
+            else:
+                eligible.intersection_update({"dense"} | {n for n, bit in zip(names[1:], bits[1:]) if rh["bitmask"] & bit})
+        c_dense = candidate_matrix[:, C.DENSE_CORE.start:C.DENSE_CORE.end]
         s_dense = c_dense @ dense_query_slice
-
-        c_rel = candidate_matrix[:, C.RELATIONAL.start : C.RELATIONAL.end]
-        q_rel = query_1024d[C.RELATIONAL.start : C.RELATIONAL.end]
-        s_rel = -np.linalg.norm(c_rel - q_rel, axis=-1)
-        if self.relational_index is not None:
-            pred = np.array(
-                [self.relational_index.predicate_score(query_text, c["document_id"]) for c in candidates],
-                dtype=np.float32,
-            )
-            # Strong predicate prior so exact attribute matches beat near-miss distractors
-            s_rel = s_rel + 5.0 * pred
-            for i, c in enumerate(candidates):
-                if c["document_id"] in rel_hops:
-                    s_rel[i] += self.graph_struct_bonus
-
-        c_dis = candidate_matrix[:, C.DISENTANGLED.start : C.DISENTANGLED.end]
-        q_dis = query_1024d[C.DISENTANGLED.start : C.DISENTANGLED.end]
-        s_dis = c_dis @ q_dis
-
-        c_hyp = candidate_matrix[:, C.HYPERBOLIC.start : C.HYPERBOLIC.end]
-        q_hyp = query_1024d[C.HYPERBOLIC.start : C.HYPERBOLIC.end]
-        s_hyp = -self.poincare_distance(c_hyp, q_hyp)
-        if self.taxonomy_graph is not None and self.graph_struct_bonus > 0:
-            for i, c in enumerate(candidates):
-                hop = hyp_hops.get(c["document_id"])
-                if hop is not None and hop > 0:
-                    s_hyp[i] += self.graph_struct_bonus / float(hop)
-
-        c_causal = candidate_matrix[:, C.CAUSAL_TIME.start : C.CAUSAL_TIME.end]
-        q_causal = query_1024d[C.CAUSAL_TIME.start : C.CAUSAL_TIME.end]
-        s_causal = self.causal_score(q_causal, c_causal)
-        if self.causal_graph is not None and self.graph_struct_bonus > 0:
-            for i, c in enumerate(candidates):
-                hop = causal_hops.get(c["document_id"])
-                if hop is not None and hop > 0:
-                    s_causal[i] += self.graph_struct_bonus / float(hop)
-
-        channel_scores = [s_dense, s_rel, s_dis, s_hyp, s_causal]
-        if self.fusion == "rrf":
-            final_scores = self._rrf_fuse(channel_scores, w_intent)
+        active_scores = [s_dense]
+        active_weights = [float(w_intent[0])]
+        for name, region, weight in zip(names[1:],
+                                        (C.RELATIONAL, C.DISENTANGLED, C.HYPERBOLIC, C.CAUSAL_TIME),
+                                        w_intent[1:]):
+            if name not in eligible or weight <= 0:
+                continue
+            c = candidate_matrix[:, region.start:region.end]
+            q = query_1024d[region.start:region.end]
+            if not np.isfinite(c).all() or not np.isfinite(q).all():
+                continue
+            if name == "relational":
+                score = -np.linalg.norm(c - q, axis=-1)
+                if self.relational_index is not None:
+                    score += 5.0 * np.array([self.relational_index.predicate_score(query_text, r["document_id"]) for r in candidates])
+                    score += np.array([self.graph_struct_bonus if r["document_id"] in rel_hops else 0. for r in candidates])
+            elif name == "disentangled":
+                score = c @ q
+            elif name == "hyperbolic":
+                score = -self.poincare_distance(c, q)
+                if self.taxonomy_graph is not None and self.graph_struct_bonus > 0:
+                    score += np.array([self.graph_struct_bonus / hyp_hops[r["document_id"]] if r["document_id"] in hyp_hops else 0. for r in candidates])
+            else:
+                score = self.causal_score(q, c)
+                if self.causal_graph is not None and self.graph_struct_bonus > 0:
+                    score += np.array([self.graph_struct_bonus / causal_hops[r["document_id"]] if r["document_id"] in causal_hops else 0. for r in candidates])
+            if np.isfinite(score).all():
+                active_scores.append(score)
+                active_weights.append(float(weight))
+        weights = np.asarray(active_weights, dtype=np.float32)
+        weights /= weights.sum()
+        if len(active_scores) == 1:
+            final_scores = s_dense
+        elif self.fusion == "rrf":
+            final_scores = self._rrf_fuse(active_scores, weights)
         else:
-            norm_scores = np.column_stack([self.zscore_normalize(s) for s in channel_scores])
-            final_scores = norm_scores @ w_intent
+            final_scores = np.column_stack([self.zscore_normalize(s) for s in active_scores]) @ weights
 
-        ranked_indices = np.argsort(final_scores)[::-1][:top_k]
+        ranked_indices = sorted(range(len(candidates)), key=lambda i: (-float(final_scores[i]), str(candidates[i]["document_id"])))[:max(0, top_k)]
         results = []
         for idx in ranked_indices:
             res = dict(candidates[idx])
@@ -465,3 +481,4 @@ class PSMRetrievalEngine:
 
 
 VectorPrismRetrievalEngine = PSMRetrievalEngine
+
